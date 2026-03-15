@@ -1,0 +1,18 @@
+# R artifacts
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+
+# Rendered output (published to RPubs)
+*.html
+
+# Trained model artifacts (reproducible from Rmd; large binaries)
+model_board/
+*.rds
+
+# RStudio/rsconnect deployment tokens
+rsconnect/
+
+# OS
+.DS_Store

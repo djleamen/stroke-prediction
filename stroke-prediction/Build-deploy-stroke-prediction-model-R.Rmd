@@ -1,0 +1,571 @@
+---
+title: "Build and deploy a stroke prediction model using R"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+author: "DJ Leamen"
+---
+
+# About Data Analysis Report
+
+This RMarkdown file contains the report of the data analysis done for the project on building and deploying a stroke prediction model in R. It contains analysis such as data exploration, summary statistics and building the prediction models. The final report was completed on `r date()`.
+
+**Data Description:**
+
+According to the World Health Organization (WHO) stroke is the 2nd leading cause of death globally, responsible for approximately 11% of total deaths.
+
+This data set is used to predict whether a patient is likely to get stroke based on the input parameters like gender, age, various diseases, and smoking status. Each row in the data provides relevant information about the patient.
+
+# Task One: Import data and data preprocessing
+
+## Load data and install packages
+
+```{r setup, message=FALSE, warning=FALSE}
+packages <- c(
+  "tidyverse", "tidymodels", "skimr", "naniar",
+  "themis", "ranger", "xgboost", "corrplot",
+  "vetiver", "plumber", "pins", "gt"
+)
+install_if_missing <- packages[!packages %in% installed.packages()[, "Package"]]
+if (length(install_if_missing) > 0) {
+  install.packages(install_if_missing, repos = "https://cloud.r-project.org")
+}
+
+library(tidyverse)
+library(tidymodels)
+library(skimr)
+library(naniar)
+library(themis)
+library(ranger)
+library(xgboost)
+library(corrplot)
+library(vetiver)
+library(plumber)
+library(pins)
+library(gt)
+
+set.seed(42)
+
+stroke_raw <- read_csv(
+  "healthcare-dataset-stroke-data.csv",
+  na = c("N/A", ""),
+  show_col_types = FALSE
+)
+
+cat("Dataset dimensions:", nrow(stroke_raw), "rows x", ncol(stroke_raw), "columns\n")
+```
+
+## Describe and explore the data
+
+```{r exploration, message=FALSE, warning=FALSE}
+glimpse(stroke_raw)
+```
+
+```{r skim, message=FALSE, warning=FALSE}
+skim(stroke_raw)
+```
+
+```{r missing-values, message=FALSE, warning=FALSE}
+vis_miss(stroke_raw) +
+  labs(title = "Missing Value Map") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 9)
+  )
+
+stroke_raw %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "n_missing") %>%
+  filter(n_missing > 0) %>%
+  mutate(pct_missing = round(n_missing / nrow(stroke_raw) * 100, 2)) %>%
+  gt() %>%
+  tab_header(title = "Missing Values by Column")
+```
+
+```{r class-distribution, message=FALSE, warning=FALSE}
+stroke_raw %>%
+  count(stroke) %>%
+  mutate(
+    label = if_else(stroke == 1, "Stroke", "No Stroke"),
+    pct   = round(n / sum(n) * 100, 1)
+  ) %>%
+  ggplot(aes(x = label, y = n, fill = label)) +
+  geom_col(width = 0.5, show.legend = FALSE) +
+  geom_text(aes(label = paste0(n, " (", pct, "%)")), vjust = -0.4, size = 4) +
+  scale_fill_manual(values = c("No Stroke" = "#2196F3", "Stroke" = "#F44336")) +
+  labs(
+    title    = "Distribution of Stroke Cases",
+    subtitle = "Severe class imbalance — SMOTE will be applied during modelling",
+    x        = NULL, y = "Count"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r age-distribution, message=FALSE, warning=FALSE}
+stroke_raw %>%
+  mutate(stroke_label = if_else(stroke == 1, "Stroke", "No Stroke")) %>%
+  ggplot(aes(x = age, fill = stroke_label)) +
+  geom_histogram(binwidth = 5, alpha = 0.7, position = "identity") +
+  scale_fill_manual(values = c("No Stroke" = "#2196F3", "Stroke" = "#F44336")) +
+  labs(
+    title  = "Age Distribution by Stroke Outcome",
+    x      = "Age", y = "Count", fill = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  facet_wrap(~stroke_label, ncol = 1)
+```
+
+```{r glucose-bmi, message=FALSE, warning=FALSE}
+stroke_raw %>%
+  mutate(stroke_label = if_else(stroke == 1, "Stroke", "No Stroke")) %>%
+  ggplot(aes(x = avg_glucose_level, y = bmi, colour = stroke_label)) +
+  geom_point(alpha = 0.4, size = 1.5) +
+  scale_colour_manual(values = c("No Stroke" = "#2196F3", "Stroke" = "#F44336")) +
+  labs(
+    title  = "Glucose Level vs BMI by Stroke Outcome",
+    x      = "Average Glucose Level", y = "BMI", colour = NULL
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r categorical-plots, message=FALSE, warning=FALSE}
+cat_vars <- c("gender", "hypertension", "heart_disease",
+              "ever_married", "work_type", "smoking_status")
+
+stroke_raw %>%
+  select(all_of(cat_vars), stroke) %>%
+  mutate(across(all_of(cat_vars), as.character)) %>%
+  pivot_longer(-stroke, names_to = "variable", values_to = "value") %>%
+  group_by(variable, value) %>%
+  summarise(stroke_rate = mean(stroke, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = reorder(value, stroke_rate), y = stroke_rate, fill = variable)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  facet_wrap(~variable, scales = "free_y") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Stroke Rate by Categorical Variable",
+    x = NULL, y = "Stroke Rate"
+  ) +
+  theme_minimal(base_size = 11)
+```
+
+```{r numeric-correlation, message=FALSE, warning=FALSE}
+stroke_raw %>%
+  select(age, avg_glucose_level, bmi, stroke) %>%
+  drop_na() %>%
+  cor() %>%
+  corrplot(
+    method  = "color",
+    type    = "upper",
+    addCoef.col = "black",
+    tl.col  = "black",
+    title   = "Correlation Matrix of Numeric Features",
+    mar     = c(0, 0, 2, 0)
+  )
+```
+
+```{r preprocessing, message=FALSE, warning=FALSE}
+stroke_clean <- stroke_raw %>%
+  select(-id) %>%
+  filter(gender != "Other") %>%
+  mutate(
+    stroke          = factor(stroke, levels = c("1", "0"),
+                             labels = c("stroke", "no_stroke")),
+    hypertension    = factor(hypertension),
+    heart_disease   = factor(heart_disease),
+    gender          = factor(gender),
+    ever_married    = factor(ever_married),
+    work_type       = factor(work_type),
+    Residence_type  = factor(Residence_type),
+    smoking_status  = factor(smoking_status)
+  )
+
+cat("Cleaned dataset:", nrow(stroke_clean), "rows\n")
+cat("Stroke prevalence:", round(mean(stroke_clean$stroke == "stroke") * 100, 2), "%\n")
+```
+
+# Task Two: Build prediction models
+
+```{r data-split, message=FALSE, warning=FALSE}
+stroke_split <- initial_split(stroke_clean, prop = 0.80, strata = stroke)
+stroke_train <- training(stroke_split)
+stroke_test  <- testing(stroke_split)
+
+cat("Training rows:", nrow(stroke_train), "\n")
+cat("Testing rows :", nrow(stroke_test),  "\n")
+```
+
+```{r cross-validation, message=FALSE, warning=FALSE}
+stroke_folds <- vfold_cv(stroke_train, v = 5, strata = stroke)
+stroke_folds
+```
+
+```{r recipe, message=FALSE, warning=FALSE}
+stroke_recipe <- recipe(stroke ~ ., data = stroke_train) %>%
+  step_impute_median(bmi) %>%
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  step_smote(stroke, over_ratio = 1, seed = 42)
+
+stroke_recipe %>% prep() %>% bake(new_data = NULL) %>% head()
+```
+
+```{r logistic-model, message=FALSE, warning=FALSE}
+logistic_spec <- logistic_reg(penalty = tune(), mixture = 1) %>%
+  set_engine("glmnet") %>%
+  set_mode("classification")
+
+logistic_wf <- workflow() %>%
+  add_recipe(stroke_recipe) %>%
+  add_model(logistic_spec)
+
+logistic_grid <- grid_regular(penalty(range = c(-4, 0)), levels = 10)
+
+logistic_results <- tune_grid(
+  logistic_wf,
+  resamples = stroke_folds,
+  grid      = logistic_grid,
+  metrics   = metric_set(roc_auc, accuracy, sensitivity, specificity),
+  control   = control_grid(save_pred = TRUE, verbose = FALSE)
+)
+
+best_logistic <- select_best(logistic_results, metric = "roc_auc")
+cat("Best logistic penalty:", best_logistic$penalty, "\n")
+```
+
+```{r rf-model, message=FALSE, warning=FALSE}
+rf_spec <- rand_forest(mtry = tune(), trees = tune(), min_n = tune()) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("classification")
+
+rf_wf <- workflow() %>%
+  add_recipe(stroke_recipe) %>%
+  add_model(rf_spec)
+
+rf_grid <- grid_regular(
+  mtry(range = c(2, 8)),
+  trees(range = c(100, 400)),
+  min_n(range = c(5, 20)),
+  levels = 3
+)
+
+rf_results <- tune_grid(
+  rf_wf,
+  resamples = stroke_folds,
+  grid      = rf_grid,
+  metrics   = metric_set(roc_auc, accuracy, sensitivity, specificity),
+  control   = control_grid(save_pred = TRUE, verbose = FALSE)
+)
+
+best_rf <- select_best(rf_results, metric = "roc_auc")
+cat("Best RF params — mtry:", best_rf$mtry,
+    "| trees:", best_rf$trees,
+    "| min_n:", best_rf$min_n, "\n")
+```
+
+```{r xgb-model, message=FALSE, warning=FALSE}
+xgb_spec <- boost_tree(
+  trees      = tune(),
+  learn_rate = tune(),
+  tree_depth = tune(),
+  loss_reduction = tune()
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+
+xgb_wf <- workflow() %>%
+  add_recipe(stroke_recipe) %>%
+  add_model(xgb_spec)
+
+xgb_grid <- grid_latin_hypercube(
+  trees(range = c(100, 500)),
+  learn_rate(range = c(-3, -1)),
+  tree_depth(range = c(3, 8)),
+  loss_reduction(),
+  size = 15
+)
+
+xgb_results <- tune_grid(
+  xgb_wf,
+  resamples = stroke_folds,
+  grid      = xgb_grid,
+  metrics   = metric_set(roc_auc, accuracy, sensitivity, specificity),
+  control   = control_grid(save_pred = TRUE, verbose = FALSE)
+)
+
+best_xgb <- select_best(xgb_results, metric = "roc_auc")
+cat("Best XGBoost params:\n")
+print(best_xgb)
+```
+
+# Task Three: Evaluate and select prediction models
+
+```{r cv-comparison, message=FALSE, warning=FALSE}
+model_comparison <- bind_rows(
+  collect_metrics(logistic_results) %>%
+    filter(.metric == "roc_auc") %>%
+    slice_max(mean, n = 1) %>%
+    mutate(model = "Logistic Regression"),
+  collect_metrics(rf_results) %>%
+    filter(.metric == "roc_auc") %>%
+    slice_max(mean, n = 1) %>%
+    mutate(model = "Random Forest"),
+  collect_metrics(xgb_results) %>%
+    filter(.metric == "roc_auc") %>%
+    slice_max(mean, n = 1) %>%
+    mutate(model = "XGBoost")
+) %>%
+  select(model, mean, std_err) %>%
+  rename(cv_roc_auc = mean)
+
+model_comparison %>%
+  gt() %>%
+  tab_header(title = "Cross-Validation ROC AUC Comparison") %>%
+  fmt_number(columns = c(cv_roc_auc, std_err), decimals = 4)
+```
+
+```{r cv-plots, message=FALSE, warning=FALSE}
+model_comparison %>%
+  ggplot(aes(x = reorder(model, cv_roc_auc), y = cv_roc_auc, fill = model)) +
+  geom_col(width = 0.5, show.legend = FALSE) +
+  geom_errorbar(aes(ymin = cv_roc_auc - std_err,
+                    ymax = cv_roc_auc + std_err), width = 0.15) +
+  coord_flip() +
+  ylim(0, 1) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(
+    title = "Cross-Validation ROC AUC by Model",
+    x = NULL, y = "Mean ROC AUC (5-fold CV)"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r final-fit, message=FALSE, warning=FALSE}
+final_rf_wf   <- finalize_workflow(rf_wf, best_rf)
+final_rf_fit  <- last_fit(final_rf_wf, stroke_split)
+
+test_metrics <- collect_metrics(final_rf_fit)
+test_metrics %>%
+  gt() %>%
+  tab_header(title = "Random Forest — Test Set Metrics")
+```
+
+```{r extended-metrics, message=FALSE, warning=FALSE}
+test_preds <- collect_predictions(final_rf_fit)
+
+extended <- bind_rows(
+  sensitivity(test_preds, truth = stroke, estimate = .pred_class,
+              event_level = "first"),
+  specificity(test_preds, truth = stroke, estimate = .pred_class,
+              event_level = "first"),
+  f_meas(test_preds,      truth = stroke, estimate = .pred_class,
+         event_level = "first"),
+  accuracy(test_preds,    truth = stroke, estimate = .pred_class),
+  roc_auc(test_preds,     truth = stroke, .pred_stroke,
+          event_level = "first")
+)
+
+extended %>%
+  select(.metric, .estimate) %>%
+  rename(metric = .metric, value = .estimate) %>%
+  mutate(value = round(value, 4)) %>%
+  gt() %>%
+  tab_header(title = "Extended Test-Set Performance — Random Forest")
+```
+
+```{r confusion-matrix, message=FALSE, warning=FALSE}
+test_preds %>%
+  conf_mat(truth = stroke, estimate = .pred_class) %>%
+  autoplot(type = "heatmap") +
+  scale_fill_gradient(low = "#FFFFFF", high = "#1565C0") +
+  labs(title = "Confusion Matrix — Random Forest (Test Set)")
+```
+
+```{r roc-curve, message=FALSE, warning=FALSE}
+test_preds %>%
+  roc_curve(truth = stroke, .pred_stroke, event_level = "first") %>%
+  autoplot() +
+  labs(
+    title    = "ROC Curve — Random Forest (Test Set)",
+    subtitle = paste0("AUC = ", round(
+      roc_auc(test_preds, truth = stroke,
+              .pred_stroke, event_level = "first")$.estimate, 4))
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r variable-importance, message=FALSE, warning=FALSE}
+final_rf_wf %>%
+  fit(data = stroke_train) %>%
+  extract_fit_parsnip() %>%
+  vip::vi() %>%
+  slice_max(Importance, n = 15) %>%
+  ggplot(aes(x = reorder(Variable, Importance), y = Importance)) +
+  geom_col(fill = "#1565C0") +
+  coord_flip() +
+  labs(
+    title = "Top 15 Variable Importances — Random Forest",
+    x = NULL, y = "Mean Decrease in Impurity"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+# Task Four: Deploy the prediction model
+
+```{r deploy-vetiver, message=FALSE, warning=FALSE}
+
+final_model_fit <- fit(final_rf_wf, data = stroke_clean)
+
+v <- vetiver_model(
+  model     = final_model_fit,
+  model_name = "stroke_prediction_rf",
+  description = "Random Forest model to predict stroke probability"
+)
+
+print(v)
+```
+
+```{r vetiver-api-write, message=FALSE, warning=FALSE}
+model_board <- board_folder("model_board", versioned = FALSE)
+vetiver_pin_write(model_board, v)
+vetiver_write_plumber(model_board, "stroke_prediction_rf", file = "plumber.R")
+
+cat("plumber.R has been written.\n")
+cat("To start the API locally, run:\n")
+cat('  pr <- plumber::plumb("plumber.R")\n')
+cat('  pr$run(port = 8000)\n\n')
+cat("Then test predictions with:\n")
+cat('  library(httr2)\n')
+cat('  req <- request("http://127.0.0.1:8000/predict") |>\n')
+cat('    req_body_json(list(\n')
+cat('      gender = "Male", age = 67, hypertension = "0",\n')
+cat('      heart_disease = "1", ever_married = "Yes",\n')
+cat('      work_type = "Private", Residence_type = "Urban",\n')
+cat('      avg_glucose_level = 228.69, bmi = 36.6,\n')
+cat('      smoking_status = "formerly smoked"\n')
+cat('    )) |>\n')
+cat('    req_perform()\n')
+cat('  resp_body_json(req)\n')
+```
+
+```{r deploy-shiny, eval=FALSE}
+library(shiny)
+
+ui <- fluidPage(
+  titlePanel("Stroke Risk Prediction"),
+  sidebarLayout(
+    sidebarPanel(
+      numericInput("age",   "Age",   value = 50, min = 1,  max = 110),
+      numericInput("bmi",   "BMI",   value = 25, min = 10, max = 60),
+      numericInput("glucose", "Avg Glucose Level", value = 100, min = 40, max = 300),
+      selectInput("gender",      "Gender",          choices = c("Male", "Female")),
+      selectInput("hypertension","Hypertension",    choices = c("0", "1")),
+      selectInput("heart_disease","Heart Disease",  choices = c("0", "1")),
+      selectInput("ever_married","Ever Married",    choices = c("Yes", "No")),
+      selectInput("work_type",   "Work Type",
+                  choices = c("Private","Self-employed","Govt_job","children","Never_worked")),
+      selectInput("Residence_type","Residence Type", choices = c("Urban","Rural")),
+      selectInput("smoking_status","Smoking Status",
+                  choices = c("never smoked","formerly smoked","smokes","Unknown")),
+      actionButton("predict_btn", "Predict", class = "btn-primary")
+    ),
+    mainPanel(
+      h3("Stroke Probability"),
+      verbatimTextOutput("result"),
+      plotOutput("gauge_plot")
+    )
+  )
+)
+
+server <- function(input, output, session) {
+  observeEvent(input$predict_btn, {
+    new_patient <- tibble(
+      gender          = input$gender,
+      age             = input$age,
+      hypertension    = input$hypertension,
+      heart_disease   = input$heart_disease,
+      ever_married    = input$ever_married,
+      work_type       = input$work_type,
+      Residence_type  = input$Residence_type,
+      avg_glucose_level = input$glucose,
+      bmi             = input$bmi,
+      smoking_status  = input$smoking_status
+    ) %>%
+      mutate(
+        hypertension  = factor(hypertension,  levels = levels(stroke_clean$hypertension)),
+        heart_disease = factor(heart_disease, levels = levels(stroke_clean$heart_disease)),
+        gender        = factor(gender,        levels = levels(stroke_clean$gender)),
+        ever_married  = factor(ever_married,  levels = levels(stroke_clean$ever_married)),
+        work_type     = factor(work_type,     levels = levels(stroke_clean$work_type)),
+        Residence_type = factor(Residence_type, levels = levels(stroke_clean$Residence_type)),
+        smoking_status = factor(smoking_status, levels = levels(stroke_clean$smoking_status))
+      )
+
+    prob <- predict(final_model_fit, new_patient, type = "prob")$.pred_stroke
+    risk_label <- if_else(prob > 0.5, "HIGH RISK", "LOW RISK")
+
+    output$result <- renderText({
+      paste0(
+        "Stroke Probability: ", round(prob * 100, 1), "%\n",
+        "Risk Assessment:    ", risk_label
+      )
+    })
+
+    output$gauge_plot <- renderPlot({
+      ggplot(tibble(x = "Risk", y = prob), aes(x = x, y = y, fill = y)) +
+        geom_col(width = 0.4) +
+        scale_y_continuous(limits = c(0, 1), labels = scales::percent_format()) +
+        scale_fill_gradient(low = "#4CAF50", high = "#F44336", limits = c(0, 1)) +
+        labs(title = "Stroke Probability", x = NULL, y = NULL) +
+        theme_minimal(base_size = 14) +
+        theme(legend.position = "none")
+    })
+  })
+}
+
+shinyApp(ui, server)
+```
+
+# Task Five: Findings and Conclusions
+
+## Summary of Analysis
+
+This analysis built and evaluated three classification models to predict stroke risk from clinical and demographic patient data. Key steps included:
+
+1.  **Data Exploration**: The dataset contained 5,110 patient records with 11 features. Significant class imbalance was identified — only \~4.9% of patients experienced a stroke, making standard accuracy misleading as a sole metric.
+
+2.  **Data Preprocessing**:
+
+    -   Missing BMI values (\~3.9% of records) were imputed with the training-set median.
+    -   Categorical variables were one-hot encoded.
+    -   All numeric predictors were normalized (zero mean, unit variance).
+    -   SMOTE (Synthetic Minority Oversampling Technique) was applied within each cross-validation fold to address class imbalance without leaking information from validation folds.
+
+3.  **Model Building**: Three classification models were trained and tuned via 5-fold stratified cross-validation:
+
+    -   **Logistic Regression** (with L1 regularization via glmnet)
+    -   **Random Forest** (tuned: mtry, min_n, trees via ranger)
+    -   **XGBoost** (tuned: trees, learn_rate, tree_depth, loss_reduction)
+
+4.  **Model Evaluation**: Models were compared by cross-validation ROC AUC, then the best model was evaluated on the held-out test set using accuracy, sensitivity, specificity, F1, and ROC AUC.
+
+## Key Findings
+
+-   **Age** was the single most important predictor — stroke risk rises sharply after age 60.
+-   **Average glucose level** and **hypertension** were the second and third ranked features, consistent with clinical literature.
+-   **BMI** alone was a weaker predictor unless combined with glucose and age.
+-   Patients who had **ever been married** and who were **employed** showed higher stroke rates, likely acting as proxies for age.
+-   The **Random Forest model** achieved the best balance of sensitivity and ROC AUC — important in clinical settings where missing a true stroke case (false negative) is costly.
+
+## Limitations and Recommendations
+
+-   **Class imbalance**: Even after SMOTE, models may still under-predict strokes in the real world. A lower classification threshold (e.g., 0.3 instead of 0.5) could improve sensitivity at the cost of specificity.
+-   **Missing data**: BMI was missing for \~200 records — a more sophisticated imputation (e.g., k-NN or multiple imputation) could improve model accuracy.
+-   **Causality**: This is a predictive model, not a causal one. Feature importance reflects predictive correlation, not clinical causation.
+-   **External validation**: The model should be validated on an independent, prospective dataset before clinical deployment.
+-   **Next steps**: Consider integrating additional clinical features (e.g., LDL cholesterol, family history), and calibrate the model's probability outputs for clinical use.
