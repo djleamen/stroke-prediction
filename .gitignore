@@ -4,8 +4,9 @@
 .Rproj.user/
 *.Rproj
 
-# Rendered output (published to RPubs)
-*.html
+# Knit caches / supporting files (keep the rendered report itself tracked)
+*_files/
+*_cache/
 
 # Trained model artifacts (reproducible from Rmd; large binaries)
 model_board/
