@@ -1,2 +1,9 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Exclude rendered knit output from GitHub language stats
+*.html linguist-generated=true
+
+# Tell Linguist this is an R project (Rmd is detected, but reinforce R)
+*.Rmd linguist-detectable=true
+*.Rmd linguist-language=RMarkdown
