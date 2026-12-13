@@ -7,14 +7,14 @@ library(vetiver)
 
 # Packages needed to generate model predictions
 if (FALSE) {
+    library(glmnet)
     library(parsnip)
-    library(ranger)
     library(recipes)
     library(themis)
     library(workflows)
 }
 b <- board_folder(path = "model_board")
-v <- vetiver_pin_read(b, "stroke_prediction_rf")
+v <- vetiver_pin_read(b, "stroke_prediction_model")
 
 #* @plumber
 function(pr) {
