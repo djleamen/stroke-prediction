@@ -27,8 +27,8 @@ This data set is used to predict whether a patient is likely to get stroke based
 ```{r setup, message=FALSE, warning=FALSE}
 packages <- c(
   "tidyverse", "tidymodels", "skimr", "naniar",
-  "themis", "ranger", "xgboost", "corrplot",
-  "vetiver", "plumber", "pins", "gt"
+  "themis", "glmnet", "ranger", "xgboost", "corrplot",
+  "vetiver", "plumber", "pins", "gt", "vip"
 )
 install_if_missing <- packages[!packages %in% installed.packages()[, "Package"]]
 if (length(install_if_missing) > 0) {
@@ -345,18 +345,29 @@ model_comparison %>%
   theme_minimal(base_size = 13)
 ```
 
-```{r final-fit, message=FALSE, warning=FALSE}
-final_rf_wf   <- finalize_workflow(rf_wf, best_rf)
-final_rf_fit  <- last_fit(final_rf_wf, stroke_split)
+```{r select-best, message=FALSE, warning=FALSE}
+# Carry forward whichever model scored the highest mean CV ROC AUC above.
+best_model_name <- model_comparison$model[which.max(model_comparison$cv_roc_auc)]
+final_wf <- switch(
+  best_model_name,
+  "Logistic Regression" = finalize_workflow(logistic_wf, best_logistic),
+  "Random Forest"       = finalize_workflow(rf_wf, best_rf),
+  "XGBoost"             = finalize_workflow(xgb_wf, best_xgb)
+)
+cat("Selected model:", best_model_name, "\n")
+```
 
-test_metrics <- collect_metrics(final_rf_fit)
+```{r final-fit, message=FALSE, warning=FALSE}
+final_fit <- last_fit(final_wf, stroke_split)
+
+test_metrics <- collect_metrics(final_fit)
 test_metrics %>%
   gt() %>%
-  tab_header(title = "Random Forest — Test Set Metrics")
+  tab_header(title = paste(best_model_name, "— Test Set Metrics"))
 ```
 
 ```{r extended-metrics, message=FALSE, warning=FALSE}
-test_preds <- collect_predictions(final_rf_fit)
+test_preds <- collect_predictions(final_fit)
 
 extended <- bind_rows(
   sensitivity(test_preds, truth = stroke, estimate = .pred_class,
@@ -375,7 +386,7 @@ extended %>%
   rename(metric = .metric, value = .estimate) %>%
   mutate(value = round(value, 4)) %>%
   gt() %>%
-  tab_header(title = "Extended Test-Set Performance — Random Forest")
+  tab_header(title = paste("Extended Test-Set Performance —", best_model_name))
 ```
 
 ```{r confusion-matrix, message=FALSE, warning=FALSE}
@@ -383,7 +394,7 @@ test_preds %>%
   conf_mat(truth = stroke, estimate = .pred_class) %>%
   autoplot(type = "heatmap") +
   scale_fill_gradient(low = "#FFFFFF", high = "#1565C0") +
-  labs(title = "Confusion Matrix — Random Forest (Test Set)")
+  labs(title = paste("Confusion Matrix —", best_model_name, "(Test Set)"))
 ```
 
 ```{r roc-curve, message=FALSE, warning=FALSE}
@@ -391,7 +402,7 @@ test_preds %>%
   roc_curve(truth = stroke, .pred_stroke, event_level = "first") %>%
   autoplot() +
   labs(
-    title    = "ROC Curve — Random Forest (Test Set)",
+    title    = paste("ROC Curve —", best_model_name, "(Test Set)"),
     subtitle = paste0("AUC = ", round(
       roc_auc(test_preds, truth = stroke,
               .pred_stroke, event_level = "first")$.estimate, 4))
@@ -400,17 +411,26 @@ test_preds %>%
 ```
 
 ```{r variable-importance, message=FALSE, warning=FALSE}
-final_rf_wf %>%
+# vip reads glmnet coefficients at the smallest penalty in the path unless it
+# is told otherwise, so pass the tuned penalty to show the model that is used.
+vi_args <- if (best_model_name == "Logistic Regression") {
+  list(lambda = best_logistic$penalty)
+} else {
+  list()
+}
+
+final_wf %>%
   fit(data = stroke_train) %>%
   extract_fit_parsnip() %>%
-  vip::vi() %>%
-  slice_max(Importance, n = 15) %>%
+  { do.call(vip::vi, c(list(.), vi_args)) } %>%
+  filter(Importance > 0) %>%
+  slice_max(Importance, n = 15, with_ties = FALSE) %>%
   ggplot(aes(x = reorder(Variable, Importance), y = Importance)) +
   geom_col(fill = "#1565C0") +
   coord_flip() +
   labs(
-    title = "Top 15 Variable Importances — Random Forest",
-    x = NULL, y = "Mean Decrease in Impurity"
+    title = paste("Top 15 Variable Importances —", best_model_name),
+    x = NULL, y = "Importance"
   ) +
   theme_minimal(base_size = 12)
 ```
@@ -419,12 +439,12 @@ final_rf_wf %>%
 
 ```{r deploy-vetiver, message=FALSE, warning=FALSE}
 
-final_model_fit <- fit(final_rf_wf, data = stroke_clean)
+final_model_fit <- fit(final_wf, data = stroke_clean)
 
 v <- vetiver_model(
   model     = final_model_fit,
-  model_name = "stroke_prediction_rf",
-  description = "Random Forest model to predict stroke probability"
+  model_name = "stroke_prediction_model",
+  description = paste(best_model_name, "model to predict stroke probability")
 )
 
 print(v)
@@ -433,7 +453,7 @@ print(v)
 ```{r vetiver-api-write, message=FALSE, warning=FALSE}
 model_board <- board_folder("model_board", versioned = FALSE)
 vetiver_pin_write(model_board, v)
-vetiver_write_plumber(model_board, "stroke_prediction_rf", file = "plumber.R")
+vetiver_write_plumber(model_board, "stroke_prediction_model", file = "plumber.R")
 
 cat("plumber.R has been written.\n")
 cat("To start the API locally, run:\n")
@@ -557,10 +577,9 @@ This analysis built and evaluated three classification models to predict stroke 
 ## Key Findings
 
 -   **Age** was the single most important predictor — stroke risk rises sharply after age 60.
--   **Average glucose level** and **hypertension** were the second and third ranked features, consistent with clinical literature.
--   **BMI** alone was a weaker predictor unless combined with glucose and age.
+-   **Average glucose level** was the second most important feature, consistent with clinical literature. In the logistic model, **hypertension** and **heart disease** keep small weights, and the lasso penalty drops **BMI**, gender, residence type and marital status entirely.
 -   Patients who had **ever been married** and who were **employed** showed higher stroke rates, likely acting as proxies for age.
--   The **Random Forest model** achieved the best balance of sensitivity and ROC AUC — important in clinical settings where missing a true stroke case (false negative) is costly.
+-   **`r best_model_name`** had the highest cross-validated ROC AUC (`r sprintf("%.3f", max(model_comparison$cv_roc_auc))`), so it is the model evaluated on the test set and deployed. On the held-out test set it reached a ROC AUC of `r sprintf("%.3f", extended$.estimate[extended$.metric == "roc_auc"])` and a sensitivity of `r sprintf("%.2f", extended$.estimate[extended$.metric == "sensitivity"])` at the default 0.5 threshold. Sensitivity is what matters most clinically, because a missed stroke (false negative) is costly, so see the threshold note below.
 
 ## Limitations and Recommendations
 

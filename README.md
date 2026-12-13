@@ -13,7 +13,7 @@ stroke-prediction/
 │   ├── Build-deploy-stroke-prediction-model-R.html # Rendered report
 │   ├── healthcare-dataset-stroke-data.csv          # Source dataset (5,110 records)
 │   ├── plumber.R                                   # Auto-generated REST API
-│   └── model_board/                                # Versioned model artifacts (pinned via `pins`)
+│   └── model_board/                                # Pinned model (created when you knit; not committed)
 └── README.md
 ```
 
@@ -46,7 +46,7 @@ Note: the data is severely imbalanced — only ~4.9% of patients had a stroke.
    - Random Forest (`ranger`)
    - XGBoost (`xgboost`)
 4. **Evaluation** — compared by ROC AUC; the best model is evaluated on a held-out test set with accuracy, sensitivity, specificity, F1, and ROC AUC.
-5. **Deployment** — the final Random Forest workflow is pinned with `vetiver` and exposed via a `plumber` API.
+5. **Deployment** — the model with the best cross-validated ROC AUC is refit on all the data, pinned with `vetiver` as `stroke_prediction_model`, and exposed via a `plumber` API.
 
 ## Getting Started
 
@@ -62,7 +62,7 @@ The Rmd installs missing packages automatically, but you can pre-install them:
 ```r
 install.packages(c(
   "tidyverse", "tidymodels", "skimr", "naniar",
-  "themis", "ranger", "xgboost", "corrplot",
+  "themis", "glmnet", "ranger", "xgboost", "corrplot",
   "vetiver", "plumber", "pins", "gt", "vip"
 ))
 ```
@@ -91,8 +91,10 @@ Then open `http://127.0.0.1:8000/__docs__/` for the interactive API documentatio
 ```r
 library(httr2)
 
+# The API takes a JSON array of patients (one object per row), so wrap even a
+# single patient in a list.
 resp <- request("http://127.0.0.1:8000/predict") |>
-  req_body_json(list(
+  req_body_json(list(list(
     gender            = "Male",
     age               = 67,
     hypertension      = "0",
@@ -103,18 +105,23 @@ resp <- request("http://127.0.0.1:8000/predict") |>
     avg_glucose_level = 228.69,
     bmi               = 36.6,
     smoking_status    = "formerly smoked"
-  )) |>
+  ))) |>
   req_perform()
 
 resp_body_json(resp)
+#> [[1]]
+#> [[1]]$.pred_class
+#> [1] "stroke"
 ```
+
+The response holds the predicted class for each patient. A bare object (not in an array) gets an HTTP 500 from the vetiver endpoint.
 
 ## Key Findings
 
 - **Age** is the single strongest predictor — stroke risk rises sharply after age 60.
-- **Average glucose level** and **hypertension** are the next most important features, consistent with clinical literature.
-- **BMI** alone is a weaker signal unless combined with glucose and age.
-- The **Random Forest** model achieved the best balance of sensitivity and ROC AUC, which is important in clinical settings where missing a true stroke case is costly.
+- **Average glucose level** is the next most important feature, consistent with clinical literature. Hypertension and heart disease keep small weights in the deployed model, and its lasso penalty drops BMI, gender, residence type and marital status entirely.
+- **Logistic regression** had the best cross-validated ROC AUC (0.842, against 0.823 for XGBoost and 0.805 for Random Forest in the committed report), so it is the model evaluated on the test set and deployed. The notebook picks the winner from the CV table, so a re-run that ranks the models differently deploys that model instead.
+- On the held-out test set the deployed model has a ROC AUC of 0.819 and, at the default 0.5 threshold, a sensitivity of 0.78 and a specificity of 0.72: it catches most strokes at the cost of many false alarms. See the threshold note under Limitations.
 
 ## Limitations
 
