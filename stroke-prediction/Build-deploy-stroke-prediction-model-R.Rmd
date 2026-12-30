@@ -28,7 +28,7 @@ This data set is used to predict whether a patient is likely to get stroke based
 packages <- c(
   "tidyverse", "tidymodels", "skimr", "naniar",
   "themis", "glmnet", "ranger", "xgboost", "corrplot",
-  "vetiver", "plumber", "pins", "gt", "vip"
+  "vetiver", "plumber", "pins", "gt", "vip", "future"
 )
 install_if_missing <- packages[!packages %in% installed.packages()[, "Package"]]
 if (length(install_if_missing) > 0) {
@@ -47,6 +47,9 @@ library(vetiver)
 library(plumber)
 library(pins)
 library(gt)
+
+# Tune the cross-validation folds in parallel, leaving one core free
+future::plan(future::multisession, workers = max(1, future::availableCores() - 1))
 
 set.seed(42)
 
@@ -435,6 +438,39 @@ final_wf %>%
   theme_minimal(base_size = 12)
 ```
 
+## Turning scores into probabilities
+
+SMOTE trains the model on as many strokes as non-strokes, while only about 5% of real patients had one. The model ranks patients well, but its `.pred_stroke` is far too high to read as a probability. Undoing the change in class balance fixes that without affecting the ranking.
+
+```{r calibration, message=FALSE, warning=FALSE}
+stroke_rate <- mean(stroke_train$stroke == "stroke")
+
+# Rescale the odds from the 50/50 balance SMOTE creates to the real stroke rate
+score_to_probability <- function(score, rate = stroke_rate) {
+  score * rate / (score * rate + (1 - score) * (1 - rate))
+}
+
+test_preds %>%
+  mutate(
+    probability = score_to_probability(.pred_stroke),
+    score_band  = cut(.pred_stroke, c(0, 0.3, 0.5, 0.7, 1), include.lowest = TRUE)
+  ) %>%
+  group_by(score_band) %>%
+  summarise(
+    patients    = n(),
+    score       = mean(.pred_stroke),
+    probability = mean(probability),
+    actual      = mean(stroke == "stroke")
+  ) %>%
+  gt() %>%
+  tab_header(title = "Model Score, Corrected Probability and Actual Stroke Rate (Test Set)") %>%
+  cols_label(
+    score_band = "Score band", patients = "Patients", score = "Mean score",
+    probability = "Corrected probability", actual = "Actual stroke rate"
+  ) %>%
+  fmt_percent(columns = c(score, probability, actual), decimals = 1)
+```
+
 # Task Four: Deploy the prediction model
 
 ```{r deploy-vetiver, message=FALSE, warning=FALSE}
@@ -444,7 +480,7 @@ final_model_fit <- fit(final_wf, data = stroke_clean)
 v <- vetiver_model(
   model     = final_model_fit,
   model_name = "stroke_prediction_model",
-  description = paste(best_model_name, "model to predict stroke probability")
+  description = paste(best_model_name, "model to classify stroke risk")
 )
 
 print(v)
@@ -459,16 +495,16 @@ cat("plumber.R has been written.\n")
 cat("To start the API locally, run:\n")
 cat('  pr <- plumber::plumb("plumber.R")\n')
 cat('  pr$run(port = 8000)\n\n')
-cat("Then test predictions with:\n")
+cat("Then test predictions with (one inner list per patient):\n")
 cat('  library(httr2)\n')
 cat('  req <- request("http://127.0.0.1:8000/predict") |>\n')
-cat('    req_body_json(list(\n')
+cat('    req_body_json(list(list(\n')
 cat('      gender = "Male", age = 67, hypertension = "0",\n')
 cat('      heart_disease = "1", ever_married = "Yes",\n')
 cat('      work_type = "Private", Residence_type = "Urban",\n')
 cat('      avg_glucose_level = 228.69, bmi = 36.6,\n')
 cat('      smoking_status = "formerly smoked"\n')
-cat('    )) |>\n')
+cat('    ))) |>\n')
 cat('    req_perform()\n')
 cat('  resp_body_json(req)\n')
 ```
@@ -526,21 +562,24 @@ server <- function(input, output, session) {
         smoking_status = factor(smoking_status, levels = levels(stroke_clean$smoking_status))
       )
 
-    prob <- predict(final_model_fit, new_patient, type = "prob")$.pred_stroke
-    risk_label <- if_else(prob > 0.5, "HIGH RISK", "LOW RISK")
+    score <- predict(final_model_fit, new_patient, type = "prob")$.pred_stroke
+    prob  <- score_to_probability(score)
+    # Same cut-off as the API: a score of 0.5, i.e. riskier than average
+    risk_label <- if_else(score > 0.5, "HIGH RISK", "LOW RISK")
 
     output$result <- renderText({
       paste0(
-        "Stroke Probability: ", round(prob * 100, 1), "%\n",
+        "Stroke Probability: ", round(prob * 100, 1), "%",
+        " (average patient: ", round(stroke_rate * 100, 1), "%)\n",
         "Risk Assessment:    ", risk_label
       )
     })
 
     output$gauge_plot <- renderPlot({
-      ggplot(tibble(x = "Risk", y = prob), aes(x = x, y = y, fill = y)) +
+      ggplot(tibble(x = "Risk", y = prob), aes(x = x, y = y, fill = risk_label)) +
         geom_col(width = 0.4) +
         scale_y_continuous(limits = c(0, 1), labels = scales::percent_format()) +
-        scale_fill_gradient(low = "#4CAF50", high = "#F44336", limits = c(0, 1)) +
+        scale_fill_manual(values = c("LOW RISK" = "#4CAF50", "HIGH RISK" = "#F44336")) +
         labs(title = "Stroke Probability", x = NULL, y = NULL) +
         theme_minimal(base_size = 14) +
         theme(legend.position = "none")
@@ -583,8 +622,8 @@ This analysis built and evaluated three classification models to predict stroke 
 
 ## Limitations and Recommendations
 
--   **Class imbalance**: Even after SMOTE, models may still under-predict strokes in the real world. A lower classification threshold (e.g., 0.3 instead of 0.5) could improve sensitivity at the cost of specificity.
+-   **Class imbalance**: Because of SMOTE the default 0.5 threshold flags many patients who never have a stroke: on the test set only `r sprintf("%.0f%%", 100 * mean(test_preds$stroke[test_preds$.pred_class == "stroke"] == "stroke"))` of those flagged had one. A lower threshold (e.g., 0.3) misses fewer strokes but raises still more false alarms.
 -   **Missing data**: BMI was missing for \~200 records — a more sophisticated imputation (e.g., k-NN or multiple imputation) could improve model accuracy.
 -   **Causality**: This is a predictive model, not a causal one. Feature importance reflects predictive correlation, not clinical causation.
 -   **External validation**: The model should be validated on an independent, prospective dataset before clinical deployment.
--   **Next steps**: Consider integrating additional clinical features (e.g., LDL cholesterol, family history), and calibrate the model's probability outputs for clinical use.
+-   **Next steps**: Consider integrating additional clinical features (e.g., LDL cholesterol, family history), and check the corrected probabilities on new patients.
